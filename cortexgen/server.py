@@ -27,6 +27,7 @@ from cortexgen.core.models import (
 from cortexgen.core.renderers import (
     render_arquitectura_fase_2,
     render_conocimiento_kb_json,
+    render_libro_html,
     render_libro_publicable_md,
     render_plan_codigo_md,
     render_schema_json,
@@ -339,10 +340,11 @@ def exportar_triada_ssot(
     directorio_trabajo: str = ".",
     directorio_destino: str | None = None,
     manual: ManualCortexGen | None = None,
+    incluir_html: bool = False,
 ) -> dict[str, Any]:
     """
     Compila la Tríada SSOT sincronizada para las 3 audiencias:
-      - Persona: `libro_publicable.md`
+      - Persona: `libro_publicable.md` (y opcionalmente `libro_publicable.html` imprimible)
       - LLM de código: `Plan.md`
       - Máquina: `conocimiento.kb.json` + `conocimiento.schema.json`
     """
@@ -358,6 +360,8 @@ def exportar_triada_ssot(
     resultados: dict[str, str] = {}
     if salida in ("libro_publicable", "todas"):
         resultados["libro_publicable.md"] = render_libro_publicable_md(manual_obj)
+        if incluir_html:
+            resultados["libro_publicable.html"] = render_libro_html(manual_obj)
     if salida in ("plan_codigo", "todas"):
         resultados["Plan.md"] = render_plan_codigo_md(manual_obj)
     if salida in ("conocimiento_kb", "todas"):

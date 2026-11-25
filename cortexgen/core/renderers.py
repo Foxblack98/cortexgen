@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 from cortexgen.core.models import EstadoCortexGen, ManualCortexGen, SesionUnidad
 
@@ -441,3 +442,170 @@ def render_conocimiento_kb_json(manual: ManualCortexGen) -> str:
 def render_schema_json() -> str:
     """Devuelve el JSON Schema oficial Draft 2020-12 de ManualCortexGen."""
     return json.dumps(ManualCortexGen.to_json_schema_draft_2020_12(), ensure_ascii=False, indent=2) + "\n"
+
+
+def _esc(val: object) -> str:
+    return html.escape(str(val), quote=True)
+
+
+def _render_instrumento_html(s: SesionUnidad) -> str:
+    if s.tipo_instrumento == "rubrica_analitica":
+        rows = []
+        for c in s.criterios_rubrica:
+            rows.append(
+                f"<tr><td><strong>{_esc(c.criterio)}</strong> <em>({_esc(c.dimension)})</em></td>"
+                f"<td>{_esc(c.destacado_4)}</td><td>{_esc(c.logrado_3)}</td>"
+                f"<td>{_esc(c.en_desarrollo_2)}</td><td>{_esc(c.inicial_1)}</td></tr>"
+            )
+        if not rows:
+            rows.append("<tr><td colspan='5'>[DATO REQUERIDO: definir criterios de rúbrica]</td></tr>")
+        return (
+            "<table><thead><tr><th>Criterio</th><th>Destacado (4 pts)</th><th>Logrado (3 pts)</th>"
+            "<th>En Desarrollo (2 pts)</th><th>Inicial (1 pt)</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>"
+        )
+    if s.tipo_instrumento == "lista_cotejo":
+        rows = []
+        if s.items_cotejo:
+            for i, it in enumerate(s.items_cotejo, 1):
+                rows.append(f"<tr><td>{i}</td><td>{_esc(it.indicador)}</td><td>[ ]</td><td>[ ]</td><td>{_esc(it.observaciones)}</td></tr>")
+        else:
+            for i, txt in enumerate(s.items_cotejo_o_preguntas or ["[DATO REQUERIDO: indicadores]"], 1):
+                rows.append(f"<tr><td>{i}</td><td>{_esc(txt)}</td><td>[ ]</td><td>[ ]</td><td></td></tr>")
+        return (
+            "<table><thead><tr><th>N°</th><th>Indicador Observable</th><th>Sí (1 pt)</th>"
+            f"<th>No (0 pts)</th><th>Observaciones</th></tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        )
+    if s.tipo_instrumento == "coevaluacion":
+        inds = s.indicadores_coevaluacion or s.items_cotejo_o_preguntas or _COEVALUACION_DEFAULT
+        rows = "".join(f"<tr><td>{_esc(x)}</td><td></td><td></td><td></td></tr>" for x in inds)
+        return (
+            "<p><em>Escala: 1 = Nunca | 2 = A veces | 3 = Casi siempre | 4 = Siempre</em></p>"
+            "<table><thead><tr><th>Indicador Grupal</th><th>Integrante 1</th><th>Integrante 2</th><th>Integrante 3</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table>"
+        )
+    if s.preguntas_ticket:
+        items = "".join(
+            f"<li><strong>{_esc(p.etiqueta)}</strong> (<em>{_esc(p.dimension)}</em>): {_esc(p.pregunta)}</li>"
+            for p in s.preguntas_ticket
+        )
+    elif s.items_cotejo_o_preguntas:
+        items = "".join(f"<li>{_esc(q)}</li>" for q in s.items_cotejo_o_preguntas)
+    else:
+        items = "".join(
+            f"<li><strong>{_esc(etq)}</strong> (<em>{_esc(dim)}</em>): {_esc(preg)}</li>"
+            for dim, etq, preg in _TICKET_DEFAULT
+        )
+    return f"<ol>{items}</ol>"
+
+
+def render_libro_html(manual: ManualCortexGen) -> str:
+    """Renderiza `libro_publicable.html` autónomo listo para leer en navegador o imprimir a PDF."""
+    total_min = sum(s.duracion_total_min for s in manual.sesiones)
+    mapa_rows = "".join(
+        f"<tr><td>{s.numero:02d}</td><td>{_esc(s.titulo)}</td><td>{_esc(s.metodologia_activa)}</td>"
+        f"<td>{s.duracion_total_min} min</td><td>{_esc(s.tipo_instrumento.replace('_', ' ').title())}</td></tr>"
+        for s in manual.sesiones
+    )
+
+    dominio_html = ""
+    if manual.logica_dominio:
+        reglas_rows = "".join(
+            f"<tr><td><strong>{_esc(r.id)} · {_esc(r.nombre)}</strong></td>"
+            f"<td>{_esc(r.condicion)}</td><td>{_esc(r.accion)}</td></tr>"
+            for r in manual.logica_dominio.reglas_negocio
+        )
+        dominio_html = (
+            f"<section><h2>Fundamentos del Dominio ({_esc(manual.logica_dominio.dominio)})</h2>"
+            "<table><thead><tr><th>Regla</th><th>Cuándo aplica</th><th>Acción obligatoria</th></tr></thead>"
+            f"<tbody>{reglas_rows}</tbody></table></section>"
+        )
+
+    unidades_html: list[str] = []
+    for s in manual.sesiones:
+        etq_pref = "Capítulo" if manual.formato_pedagogico == "libro_didactico" else "Sesión"
+        ras_html = "".join(
+            f"<li><strong>{_esc(ra.dimension.replace('_', ' ').title())}:</strong> {_esc(ra.enunciado)}</li>"
+            for ra in s.resultados_aprendizaje
+        )
+        mats_html = "".join(f"<li>{_esc(m)}</li>" for m in s.materiales)
+        seq_rows = "".join(
+            f"<tr><td><strong>{_esc(a.momento.title())}</strong> · {_esc(a.subtitulo)}</td>"
+            f"<td>{a.minutos} min</td><td>{_esc(a.estrategia)}</td>"
+            f"<td>{_esc(a.actividad_facilitador)}</td><td><em>&laquo;{_esc(a.consigna_literal)}&raquo;</em></td></tr>"
+            for a in s.secuencia
+        )
+        errs_html = "".join(f"<li>{_esc(e)}</li>" for e in s.errores_frecuentes)
+        dua_html = "".join(f"<li>{_esc(d)}</li>" for d in s.adaptacion_dua)
+        unidades_html.append(
+            f"<article class='unit page-break'>"
+            f"<h2>{etq_pref} {s.numero:02d}: {_esc(s.titulo)}</h2>"
+            f"<p class='meta'><strong>Módulo:</strong> {_esc(s.modulo_o_unidad)} · "
+            f"<strong>Metodología:</strong> {_esc(s.metodologia_activa)} · "
+            f"<strong>Duración:</strong> {s.duracion_total_min} min</p>"
+            f"<h3>Resultados de Aprendizaje</h3><ul>{ras_html}</ul>"
+            f"<h3>Materiales e Insumos</h3><ul>{mats_html}</ul>"
+            f"<h3>Secuencia Didáctica</h3>"
+            "<table><thead><tr><th>Momento</th><th>Tiempo</th><th>Estrategia</th>"
+            "<th>Guía</th><th>Consigna literal</th></tr></thead>"
+            f"<tbody>{seq_rows}</tbody></table>"
+            f"<div class='callout callout-note'><strong>Nota para el facilitador:</strong> {_esc(s.nota_facilitador)}</div>"
+            f"<div class='callout callout-warn'><strong>Errores frecuentes a monitorear:</strong><ul>{errs_html}</ul></div>"
+            f"<div class='callout callout-dua'><strong>Adaptación DUA:</strong><ul>{dua_html}</ul></div>"
+            f"<h3>Instrumento de Evaluación ({_esc(s.tipo_instrumento.replace('_', ' ').title())})</h3>"
+            f"{_render_instrumento_html(s)}"
+            "</article>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{_esc(manual.titulo)}</title>
+  <style>
+    :root {{ --fg: #1b2430; --muted: #526071; --border: #d9e1ea; --bg: #ffffff; --accent: #0f62fe; }}
+    * {{ box-sizing: border-box; }}
+    body {{ font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; color: var(--fg); background: var(--bg); line-height: 1.6; max-width: 960px; margin: 0 auto; padding: 2rem 1.5rem; }}
+    h1, h2, h3 {{ color: #0f172a; margin-top: 1.5rem; }}
+    h1 {{ border-bottom: 3px solid var(--accent); padding-bottom: 0.5rem; }}
+    .meta {{ color: var(--muted); font-size: 0.95rem; }}
+    table {{ width: 100%; border-collapse: collapse; margin: 1rem 0; font-size: 0.92rem; }}
+    th, td {{ border: 1px solid var(--border); padding: 0.55rem 0.7rem; text-align: left; vertical-align: top; }}
+    th {{ background: #f4f7fb; font-weight: 600; }}
+    .callout {{ border-left: 4px solid var(--accent); padding: 0.75rem 1rem; margin: 1rem 0; border-radius: 4px; background: #f5f8ff; }}
+    .callout-warn {{ border-left-color: #d97706; background: #fffbeb; }}
+    .callout-dua {{ border-left-color: #059669; background: #ecfdf5; }}
+    .callout ul {{ margin: 0.4rem 0 0 1.2rem; padding: 0; }}
+    @media print {{
+      body {{ max-width: none; padding: 0; font-size: 10.5pt; }}
+      .page-break {{ break-before: page; page-break-before: always; }}
+      .callout, table {{ break-inside: avoid; }}
+    }}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>{_esc(manual.titulo)}</h1>
+    <p class="meta"><strong>Formato:</strong> {_esc(manual.formato_pedagogico.replace('_', ' ').title())} ·
+    <strong>Público:</strong> {_esc(manual.publico_objetivo)} ·
+    <strong>Carga total:</strong> {total_min} min ({len(manual.sesiones)} unidades)</p>
+    <ul>
+      <li><strong>Saber:</strong> {_esc(manual.competencia_terminal_saber)}</li>
+      <li><strong>Saber hacer:</strong> {_esc(manual.competencia_terminal_saber_hacer)}</li>
+      <li><strong>Saber ser:</strong> {_esc(manual.competencia_terminal_saber_ser)}</li>
+    </ul>
+  </header>
+  <section>
+    <h2>Mapa Curricular</h2>
+    <table>
+      <thead><tr><th>N°</th><th>Título</th><th>Metodología</th><th>Duración</th><th>Evaluación</th></tr></thead>
+      <tbody>{mapa_rows}</tbody>
+    </table>
+  </section>
+  {dominio_html}
+  {''.join(unidades_html)}
+</body>
+</html>
+"""
+

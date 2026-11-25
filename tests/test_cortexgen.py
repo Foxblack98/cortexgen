@@ -352,3 +352,80 @@ def test_cli_run_evo_doctor_y_mcp_stdio(tmp_path: Path):
                 assert payload["total_secciones"] == 3
 
     asyncio.run(_stdio_roundtrip())
+
+
+def test_adapter_registry_y_cli_adapter_externo(tmp_path: Path):
+    from cortexgen.evo.evaluator import EvaluationResult, ProjectAdapter
+    from cortexgen.evo.registry import AdapterRegistry
+
+    reg = AdapterRegistry()
+    assert "cortexgen" in reg.list_adapters()
+    assert "cli" in reg.list_adapters()
+
+    class DummyAdapter(ProjectAdapter):
+        def evaluate(self, artifact):
+            return EvaluationResult(passed_hard_gates=True, metrics={"custom": 0.9}, overall_score=0.9)
+
+    reg.register("dummy", lambda: DummyAdapter())
+    assert reg.resolve("dummy").evaluate("x").overall_score == 0.9
+
+    eval_script = tmp_path / "eval_ext.py"
+    eval_script.write_text(
+        'import json, sys; _ = sys.stdin.read(); print(json.dumps({"passed": True, "metrics": {"lint": 1.0, "tests": 0.8}}))',
+        encoding="utf-8",
+    )
+    cli_adp = reg.resolve("cli", command=[sys.executable, str(eval_script)])
+    res = cli_adp.evaluate({"codigo": "ok"})
+    assert res.passed_hard_gates is True
+    assert res.metrics == {"lint": 1.0, "tests": 0.8}
+    assert res.overall_score == 0.9
+
+
+def test_cortexgen_toml_y_html_imprimible_y_segundo_ejemplo(tmp_path: Path):
+    from cortexgen.core.renderers import render_libro_html
+
+    api_md = REPO_ROOT / "examples" / "onboarding_api_rest.md"
+    manual_api = compilar_desde_markdown(api_md, formato="libro_didactico", duracion_unidad_min=60)
+    kb = json.loads(render_conocimiento_kb_json(manual_api))
+    schema = json.loads(render_schema_json())
+    jsonschema.validate(kb, schema)
+    assert any("requests por minuto" in d for d in manual_api.recolectar_todos_datos_requeridos())
+
+    html_doc = render_libro_html(manual_api)
+    assert "<!DOCTYPE html>" in html_doc
+    assert "@media print" in html_doc
+    assert "callout-dua" in html_doc
+    assert "Onboarding de Ingeniería" in html_doc
+
+    # Probar cortexgen.toml + precedencia CLI + --html + --pretty
+    work = tmp_path / "proj"
+    work.mkdir()
+    fuente = work / "api.md"
+    fuente.write_text(api_md.read_text(encoding="utf-8"), encoding="utf-8")
+    out_cfg = work / "salida_toml"
+    db_cfg = work / "evo_toml.db"
+    (work / "cortexgen.toml").write_text(
+        f'[cortexgen]\nformato = "manual_sesiones"\nduracion = 60\nout = "{out_cfg.as_posix()}"\nevo_project = "api_rest"\nevo_db = "{db_cfg.as_posix()}"\nhtml = true\n',
+        encoding="utf-8",
+    )
+
+    exe_dir = Path(sys.executable).resolve().parent
+    cortex_bin = exe_dir / ("cortexgen.exe" if sys.platform == "win32" else "cortexgen")
+
+    run_p = subprocess.run([str(cortex_bin), "run", str(fuente)], capture_output=True, text=True, check=True)
+    run_data = json.loads(run_p.stdout)
+    assert run_data["config_aplicada"].endswith("cortexgen.toml")
+    assert (out_cfg / "libro_publicable.html").exists()
+
+    evo_pretty = subprocess.run(
+        [str(cortex_bin), "evo", "api_rest", "--db", str(db_cfg), "--pretty"],
+        capture_output=True, text=True, check=True,
+    )
+    assert "CortexGen MAP-Elites" in evo_pretty.stdout
+
+    doc_pretty = subprocess.run(
+        [str(cortex_bin), "doctor", "--pretty"],
+        capture_output=True, text=True, check=True,
+    )
+    assert "Doctor [OK]" in doc_pretty.stdout
+

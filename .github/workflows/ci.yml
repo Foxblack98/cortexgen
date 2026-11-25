@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install CortexGen
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run pytest
+        run: pytest -v
+
+      - name: Run cortexgen doctor
+        run: cortexgen doctor --pretty
+
+      - name: Run SSOT pipeline smoke test
+        run: cortexgen run examples/contabilidad_partida_doble.md --out /tmp/out_ci --html
+        if: runner.os == 'Linux'
+
+      - name: Run SSOT pipeline smoke test (Windows)
+        run: cortexgen run examples/contabilidad_partida_doble.md --out "$env:TEMP\out_ci" --html
+        if: runner.os == 'Windows'
