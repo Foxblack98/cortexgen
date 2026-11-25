@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cortexgen"
+version = "0.1.0"
+description = "Motor SSOT + MCP + MAP-Elites (CPU, $0) que transforma un .md crudo en libro editorial, plan de código para LLM y KB formal"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=2.0.0",
+    "pydantic>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "jsonschema>=4.20.0",
+]
+
+[project.scripts]
+cortexgen = "cortexgen.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cortexgen*"]

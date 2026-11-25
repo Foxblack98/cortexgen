@@ -1,0 +1,25 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# CortexGen runtime state & SQLite databases
+*.db
+*.db-shm
+*.db-wal
+.cortexgen_estado.json
+
+# Generated example outputs
+examples/out_*/
+
+# OS / IDE noise
+.DS_Store
+Thumbs.db

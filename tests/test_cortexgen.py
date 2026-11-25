@@ -1,0 +1,354 @@
+"""Suite integral de pruebas para CortexGen (core, evo MAP-Elites, installer, CLI y MCP stdio)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import jsonschema
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+import pytest
+from pydantic import ValidationError
+
+from cortexgen import KB_DIR, REPO_ROOT
+from cortexgen.core.ingest import compilar_desde_markdown, ingerir_markdown
+from cortexgen.core.models import (
+    ActividadSecuencia,
+    CasoPruebaLogica,
+    CriterioRubrica,
+    EntidadDominio,
+    ItemMapaCurricular,
+    LogicaDominio,
+    ManualCortexGen,
+    ProcedimientoLogico,
+    ReglaNegocio,
+    ResultadoAprendizaje,
+    SesionUnidad,
+)
+from cortexgen.core.renderers import (
+    render_conocimiento_kb_json,
+    render_libro_publicable_md,
+    render_plan_codigo_md,
+    render_schema_json,
+)
+from cortexgen.core.validators import VERBOS_PROHIBIDOS
+from cortexgen.evo.evaluator import CortexGenAdapter
+from cortexgen.evo.splicer import preparar_cruce_frankenstein
+from cortexgen.evo.store import EvoStore
+from cortexgen.installer import instalar_en_ides
+import cortexgen.server as srv
+
+
+def _sesion_base(numero: int = 1, reglas: list[str] | None = None) -> SesionUnidad:
+    return SesionUnidad(
+        numero=numero,
+        titulo="Partida Doble y Equilibrio Contable",
+        modulo_o_unidad="Módulo 1: Contabilidad",
+        modalidad="Presencial / Taller",
+        duracion_total_min=60,
+        metodologia_activa="Aprendizaje Basado en Tareas (TDL)",
+        estrategias_resumen=["Preguntas Exploratorias", "Cuadro Comparativo", "Ticket de Salida"],
+        resultados_aprendizaje=[
+            ResultadoAprendizaje(dimension="saber", enunciado="Identificar cuentas de Activo, Pasivo y Patrimonio según plan contable."),
+            ResultadoAprendizaje(dimension="saber_hacer", enunciado="Aplicar el principio de partida doble en asientos del Libro Diario."),
+            ResultadoAprendizaje(dimension="saber_ser", enunciado="Cumplir con el cuadre exacto Debe igual Haber sin omitir respaldos."),
+        ],
+        materiales=["Comprobantes de ejemplo", "Plantilla de Libro Diario"],
+        secuencia=[
+            ActividadSecuencia(
+                momento="inicio", subtitulo="Activación", minutos=12, estrategia="Preguntas Exploratorias",
+                actividad_facilitador="Plantea pregunta sobre descuadres.", actividad_estudiante="Analiza impacto.",
+                consigna_literal="¿Qué ocurre si un asiento no cuadra entre Debe y Haber?",
+            ),
+            ActividadSecuencia(
+                momento="desarrollo", subtitulo="Clasificación y registro", minutos=35, estrategia="Cuadro Comparativo",
+                actividad_facilitador="Modela naturaleza de cuentas y exige conclusión.", actividad_estudiante="Completa tabla.",
+                consigna_literal="Clasifica las 5 cuentas y redacta la conclusión de saldo normal.",
+            ),
+            ActividadSecuencia(
+                momento="cierre", subtitulo="Transferencia", minutos=13, estrategia="Ticket de Salida",
+                actividad_facilitador="Aplica Ticket de Salida.", actividad_estudiante="Responde transferencia.",
+                consigna_literal="¿Qué validación implementarías primero en un sistema contable?",
+            ),
+        ],
+        nota_facilitador="Verificar siempre la igualdad Debe == Haber antes de mayorizar.",
+        errores_frecuentes=["Invertir cargos y abonos en cuentas de Pasivo."],
+        adaptacion_dua=["Entregar tarjeta de bolsillo con regla de signos por tipo de cuenta."],
+        tipo_instrumento="rubrica_analitica",
+        criterios_rubrica=[
+            CriterioRubrica(
+                criterio="Cuadre de partida doble",
+                dimension="saber_hacer",
+                destacado_4="Registra 100% de asientos con Debe == Haber.",
+                logrado_3="Registra asientos con 1 error menor de glosa.",
+                en_desarrollo_2="Presenta descuadre corregido con guía.",
+                inicial_1="No logra cuadrar los asientos.",
+            ),
+        ],
+        reglas_relacionadas=reglas or [],
+    )
+
+
+def test_recursos_kb_y_tools_registradas():
+    async def _inspect():
+        t = await srv.mcp.list_tools()
+        r = await srv.mcp.list_resources()
+        p = await srv.mcp.list_prompts()
+        return t, r, p
+
+    tools, resources, prompts = asyncio.run(_inspect())
+    assert len(tools) == 13
+    assert len(resources) == 6
+    assert len(prompts) == 1
+    assert len(list(KB_DIR.glob("*.md"))) == 6
+
+
+@pytest.mark.parametrize("verbo", sorted(VERBOS_PROHIBIDOS))
+def test_bloom_rechaza_todos_los_verbos_prohibidos(verbo: str):
+    res = srv.validar_resultado_aprendizaje(
+        f"{verbo.capitalize()} los principios contables básicos.",
+        "saber",
+    )
+    assert res["valido"] is False
+
+
+def test_bloom_conjugaciones_sin_falsos_positivos():
+    assert srv.validar_resultado_aprendizaje("Comprende el balance general.", "saber")["valido"] is False
+    assert srv.validar_resultado_aprendizaje("Valora la partida doble.", "saber_ser")["valido"] is False
+    assert srv.validar_resultado_aprendizaje("Reconocer las cuentas del activo circulante.", "saber")["valido"] is True
+
+
+def test_logica_dominio_valida_referencias_y_cobertura():
+    with pytest.raises(ValidationError, match="regla inexistente"):
+        LogicaDominio(
+            dominio="Contabilidad",
+            entidades=[EntidadDominio(nombre="Asiento", descripcion="Asiento diario", atributos=["fecha", "lineas"])],
+            reglas_negocio=[ReglaNegocio(id="RN-01", nombre="Cuadre", condicion="Al guardar", accion="sum(debe)==sum(haber)")],
+            procedimientos=[ProcedimientoLogico(
+                id="PROC-01", nombre="Registrar", entradas=["lineas"], pasos=["Validar"], salidas=["ok"],
+                reglas_aplicadas=["RN-99"],
+            )],
+            casos_prueba=[],
+        )
+
+    ld = LogicaDominio(
+        dominio="Contabilidad",
+        entidades=[EntidadDominio(nombre="Asiento", descripcion="Asiento diario", atributos=["fecha", "lineas"], invariantes=["sum(debe)==sum(haber)"])],
+        reglas_negocio=[
+            ReglaNegocio(id="RN-01", nombre="Cuadre", condicion="Al guardar", accion="sum(debe)==sum(haber)"),
+            ReglaNegocio(id="RN-02", nombre="IVA", condicion="Venta afecta", accion="Aplicar [DATO REQUERIDO: tasa IVA]"),
+        ],
+        procedimientos=[ProcedimientoLogico(
+            id="PROC-01", nombre="Registrar", entradas=["lineas"], pasos=["Validar"], salidas=["ok"],
+            reglas_aplicadas=["RN-01", "RN-02"],
+        )],
+        casos_prueba=[
+            CasoPruebaLogica(id="TC-01", descripcion="Cuadre ok", entrada="D=100,H=100", resultado_esperado="Aceptado", regla_id="RN-01"),
+        ],
+    )
+    assert ld.cobertura_reglas_en_pruebas == 0.5
+    assert any("tasa IVA" in d for d in ld.datos_requeridos_dominio)
+
+
+def test_compuerta_fase_2_y_triada_ssot_manual(tmp_path: Path):
+    work = tmp_path / "w"
+    out = tmp_path / "out"
+
+    ld = LogicaDominio(
+        dominio="Contabilidad",
+        entidades=[EntidadDominio(nombre="Asiento", descripcion="Registro diario", atributos=["debe", "haber"], invariantes=["debe == haber"])],
+        reglas_negocio=[ReglaNegocio(id="RN-01", nombre="Cuadre", condicion="Al contabilizar", accion="Exigir debe == haber")],
+        procedimientos=[ProcedimientoLogico(id="PROC-01", nombre="Contabilizar", entradas=["asiento"], pasos=["Sumar"], salidas=["folio"], reglas_aplicadas=["RN-01"])],
+        casos_prueba=[CasoPruebaLogica(id="TC-01", descripcion="Descuadre rechazado", entrada="D=100,H=90", resultado_esperado="Error", regla_id="RN-01")],
+    )
+    f2 = srv.guardar_arquitectura_fase_2(
+        titulo='Manual de "Contabilidad" Práctica',
+        formato_pedagogico="libro_didactico",
+        publico_objetivo="Contadores y agentes de desarrollo",
+        modalidad_y_contexto="Autoestudio + software",
+        competencia_terminal_saber="Identificar la ecuación patrimonial.",
+        competencia_terminal_saber_hacer="Aplicar partida doble en asientos diarios.",
+        competencia_terminal_saber_ser="Cumplir normas de registro sin omitir evidencia.",
+        mapa_curricular=[
+            ItemMapaCurricular(
+                numero=1, titulo="Partida Doble", resultado_aprendizaje="Aplicar partida doble en asientos diarios.",
+                metodologia_estrategia="TDL", instrumento_evaluacion="rubrica_analitica", duracion_min=60,
+            ),
+        ],
+        logica_dominio=ld,
+        directorio_trabajo=str(work),
+    )
+    assert f2["aprobada_fase_2"] is False
+
+    sesion = _sesion_base(1, reglas=["RN-01"])
+    with pytest.raises(ValueError, match="Fase 2 no aprobada"):
+        srv.guardar_unidad_fase_3(unidad=sesion, directorio_trabajo=str(work))
+
+    srv.aprobar_arquitectura_fase_2(directorio_trabajo=str(work))
+    srv.guardar_unidad_fase_3(unidad=sesion, directorio_trabajo=str(work))
+    res = srv.exportar_triada_ssot(salida="todas", directorio_trabajo=str(work), directorio_destino=str(out))
+
+    assert len(res["archivos_escritos"]) == 4
+    libro = (out / "libro_publicable.md").read_text(encoding="utf-8")
+    plan = (out / "Plan.md").read_text(encoding="utf-8")
+    kb = json.loads((out / "conocimiento.kb.json").read_text(encoding="utf-8"))
+    schema = json.loads((out / "conocimiento.schema.json").read_text(encoding="utf-8"))
+
+    jsonschema.validate(kb, schema)
+    assert 'title: "Manual de \\"Contabilidad\\" Práctica"' in libro
+    assert "# Capítulo 01:" in libro
+    assert "## 3. Reglas de Negocio Deterministas" in plan
+    assert "`RN-01`" in plan
+    assert "`TC-01`" in plan
+    assert kb["trazabilidad"]["unidades_por_regla"]["RN-01"] == [1]
+    assert srv.auditar_documento(libro, formato="libro_didactico")["aprobado"] is True
+
+
+def test_ingesta_contabilidad_end_to_end(tmp_path: Path):
+    ej_md = REPO_ROOT / "examples" / "contabilidad_partida_doble.md"
+    info = ingerir_markdown(str(ej_md))
+    assert info["total_secciones"] == 3
+    assert len(info["reglas_candidatas"]) >= 4
+    assert any("IVA" in d for d in info["datos_requeridos_detectados"])
+
+    manual = compilar_desde_markdown(ej_md, formato="libro_didactico", duracion_unidad_min=60)
+    kb = json.loads(render_conocimiento_kb_json(manual))
+    schema = json.loads(render_schema_json())
+    jsonschema.validate(kb, schema)
+
+    plan_md = render_plan_codigo_md(manual)
+    libro_md = render_libro_publicable_md(manual)
+    assert "[DATO REQUERIDO: tasa de IVA local vigente]" in plan_md
+    assert "Bloqueantes `[DATO REQUERIDO]`" in plan_md
+    assert srv.auditar_documento(libro_md, formato="libro_didactico")["aprobado"] is True
+
+
+def test_evo_map_elites_frankenstein(tmp_path: Path):
+    db_path = tmp_path / "evo.db"
+    store = EvoStore(db_path)
+
+    # Candidato A: fuerte en pedagogía, débil en lógica de dominio
+    cand_a = store.register_candidate(
+        project="contabilidad",
+        summary="Borrador A (gran libro humano, poca lógica formal)",
+        artifact_text="A",
+        metrics={
+            "pedagogia_score": 0.95,
+            "logica_dominio_score": 0.40,
+            "cobertura_pruebas_score": 0.30,
+        },
+        passed_hard_gates=True,
+    )
+    # Candidato B: débil en pedagogía, fuerte en lógica de dominio y pruebas
+    cand_b = store.register_candidate(
+        project="contabilidad",
+        summary="Borrador B (reglas y tests sólidos, libro rígido)",
+        artifact_text="B",
+        metrics={
+            "pedagogia_score": 0.55,
+            "logica_dominio_score": 0.98,
+            "cobertura_pruebas_score": 1.00,
+        },
+        passed_hard_gates=True,
+    )
+
+    board = store.get_elites_board("contabilidad")
+    assert board["champions_by_dimension"]["pedagogia_score"]["candidate_id"] == cand_a["id"]
+    assert board["champions_by_dimension"]["logica_dominio_score"]["candidate_id"] == cand_b["id"]
+
+    cruce = preparar_cruce_frankenstein(store, "contabilidad", ["pedagogia_score", "logica_dominio_score"])
+    assert cruce["listo_para_cruce"] is True
+    assert cruce["es_hibrido_multipadre"] is True
+    assert set(cruce["parent_ids"]) == {cand_a["id"], cand_b["id"]}
+    assert "Frankenstein" in cruce["instruccion_cruce"]
+
+    # Evaluador determinista en cascada sobre objeto real
+    manual = compilar_desde_markdown(REPO_ROOT / "examples" / "contabilidad_partida_doble.md")
+    ev = CortexGenAdapter().evaluate(manual)
+    assert ev.passed_hard_gates is True
+    assert ev.metrics["pedagogia_score"] > 0.8
+
+
+def test_installer_seguro_con_archivo_vacio_y_preservando_otros_mcps(tmp_path: Path):
+    home = tmp_path / "home"
+    cfg_dir = home / ".gemini" / "config"
+    cfg_dir.mkdir(parents=True)
+    # Caso 1: archivo de 0 bytes
+    cfg_file = cfg_dir / "mcp_config.json"
+    cfg_file.write_text("", encoding="utf-8")
+
+    res = instalar_en_ides(
+        target="antigravity",
+        home_override=home,
+        command_override="C:\\fake\\cortexgen.exe",
+    )
+    assert res[0]["action"] == "install"
+    data = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert data["mcpServers"]["cortexgen"]["args"] == ["serve"]
+    assert (cfg_dir / "skills" / "cortexgen" / "SKILL.md").exists()
+
+    # Caso 2: preservar otro servidor existente al actualizar y desinstalar
+    data["mcpServers"]["otro-servidor"] = {"command": "node", "args": ["srv.js"]}
+    cfg_file.write_text(json.dumps(data), encoding="utf-8")
+
+    instalar_en_ides(target="antigravity", uninstall=True, home_override=home)
+    data_after = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert "cortexgen" not in data_after["mcpServers"]
+    assert data_after["mcpServers"]["otro-servidor"]["command"] == "node"
+    assert not (cfg_dir / "skills" / "cortexgen").exists()
+
+
+def test_cli_run_evo_doctor_y_mcp_stdio(tmp_path: Path):
+    exe_dir = Path(sys.executable).resolve().parent
+    cortex_bin = exe_dir / ("cortexgen.exe" if sys.platform == "win32" else "cortexgen")
+    assert cortex_bin.exists()
+
+    out_dir = tmp_path / "cli_out"
+    db_path = tmp_path / "cli_evo.db"
+    ej_md = REPO_ROOT / "examples" / "contabilidad_partida_doble.md"
+
+    run_proc = subprocess.run(
+        [
+            str(cortex_bin), "run", str(ej_md),
+            "--out", str(out_dir),
+            "--evo-project", "contabilidad",
+            "--db", str(db_path),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    run_json = json.loads(run_proc.stdout)
+    assert len(run_json["archivos_escritos"]) == 4
+    assert run_json["evo_registrado"]["candidate_id"] == 1
+
+    evo_proc = subprocess.run(
+        [str(cortex_bin), "evo", "contabilidad", "--db", str(db_path)],
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(evo_proc.stdout)["total_candidates"] == 1
+
+    doc_proc = subprocess.run(
+        [str(cortex_bin), "doctor"],
+        capture_output=True, text=True, check=True,
+    )
+    doc_json = json.loads(doc_proc.stdout)
+    assert doc_json["status"] == "OK"
+    assert doc_json["mcp_stdio_handshake"] == {"tools": 13, "resources": 6, "prompts": 1}
+
+    async def _stdio_roundtrip():
+        params = StdioServerParameters(command=str(cortex_bin), args=["serve"])
+        async with stdio_client(params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                call_res = await session.call_tool(
+                    "ingerir_fuente_markdown",
+                    {"ruta_md": str(ej_md), "compilar_borrador": False},
+                )
+                assert call_res.is_error is False
+                payload = json.loads(call_res.content[0].text)
+                assert payload["total_secciones"] == 3
+
+    asyncio.run(_stdio_roundtrip())
