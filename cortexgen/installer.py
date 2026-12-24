@@ -24,13 +24,17 @@ def resolver_ejecutable_cortexgen() -> str:
     return str(candidato)
 
 
-def construir_entrada_mcp(command_path: str | None = None) -> dict[str, Any]:
+def construir_entrada_mcp(
+    command_path: str | None = None,
+    args: list[str] | None = None,
+) -> dict[str, Any]:
+    args_efectivos = list(args) if args else ["serve"]
     if command_path is not None:
-        return {"command": command_path, "args": ["serve"]}
+        return {"command": command_path, "args": args_efectivos}
     cmd = resolver_ejecutable_cortexgen()
     if Path(cmd).exists():
-        return {"command": cmd, "args": ["serve"]}
-    return {"command": sys.executable, "args": ["-m", "cortexgen.cli", "serve"]}
+        return {"command": cmd, "args": args_efectivos}
+    return {"command": sys.executable, "args": ["-m", "cortexgen.cli", *args_efectivos]}
 
 
 def _rutas_destino(home: Path, appdata: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -95,6 +99,7 @@ def instalar_en_ides(
     home_override: Path | None = None,
     appdata_override: Path | None = None,
     command_override: str | None = None,
+    args_override: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Inyecta o elimina la entrada `cortexgen` y su `SKILL.md` sin sobrescribir otros MCPs."""
     home = home_override or Path.home()
@@ -114,7 +119,7 @@ def instalar_en_ides(
     else:
         raise ValueError(f"Target inválido '{target}'. Usa: auto, all, {', '.join(mapa.keys())}.")
 
-    entrada_mcp = construir_entrada_mcp(command_override)
+    entrada_mcp = construir_entrada_mcp(command_override, args_override)
     skill_src = SKILLS_DIR / "cortexgen" / "SKILL.md"
     reporte: list[dict[str, Any]] = []
 

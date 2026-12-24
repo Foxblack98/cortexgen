@@ -2,28 +2,65 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import sqlite3
-from typing import Any
+from typing import Any, Iterator
 
 
 class EvoStore:
     """Persistencia local en SQLite (CPU, $0) para candidatos evolutivos y campeones por dimensión."""
 
-    def __init__(self, db_path: str | Path = ".cortexgen_evo.db") -> None:
+    def __init__(self, db_path: str | Path = ".cortexgen_evo.db", *, create: bool = True) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        self.create = create
+        if create:
+            if self.db_path.exists() and not self.db_path.is_file():
+                raise ValueError(f"La ruta de base de datos no es un archivo regular: {self.db_path}")
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+    @contextmanager
+    def _connect(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+        if read_only:
+            if not self.db_path.is_file():
+                raise FileNotFoundError(str(self.db_path))
+            uri = self.db_path.resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        else:
+            if not self.create:
+                raise sqlite3.OperationalError("EvoStore fue abierto en modo solo lectura")
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            if not read_only:
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA synchronous = NORMAL")
+            yield conn
+            if read_only:
+                conn.rollback()
+            else:
+                conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+            except sqlite3.OperationalError:
+                # Algunos sistemas de archivos (p.ej. ciertos montajes de red) no soportan WAL.
+                pass
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS candidates (
@@ -69,11 +106,44 @@ class EvoStore:
         parent_ids: list[int] | None = None,
         notes: str = "",
     ) -> dict[str, Any]:
-        limpios = {str(k): float(v) for k, v in metrics.items()}
-        overall = round(sum(limpios.values()) / len(limpios), 4) if limpios else 0.0
-        now = datetime.now(timezone.utc).isoformat()
-        padres = [int(pid) for pid in (parent_ids or [])]
+        proyecto_limpio = str(project).strip()
+        resumen_limpio = str(summary).strip()
+        if not proyecto_limpio:
+            raise ValueError("El nombre del proyecto no puede estar vacío.")
+        if not resumen_limpio:
+            raise ValueError("El resumen del candidato no puede estar vacío.")
 
+        limpios: dict[str, float] = {}
+        for k, v in metrics.items():
+            try:
+                valor = float(v)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Métrica no numérica para '{k}': {v!r}") from exc
+            if not math.isfinite(valor):
+                raise ValueError(f"Métrica no finita para '{k}': {v!r}")
+            limpios[str(k)] = valor
+        overall = round(sum(limpios.values()) / len(limpios), 4) if limpios else 0.0
+
+        padres: list[int] = []
+        for pid in parent_ids or []:
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+                raise ValueError(f"parent_id inválido: {pid!r}")
+            if pid not in padres:
+                padres.append(pid)
+        if padres:
+            with self._connect(read_only=True) as conn:
+                existentes = {
+                    int(row["id"])
+                    for row in conn.execute(
+                        f"SELECT id FROM candidates WHERE id IN ({','.join('?' for _ in padres)})",
+                        padres,
+                    ).fetchall()
+                }
+            faltantes = [pid for pid in padres if pid not in existentes]
+            if faltantes:
+                raise ValueError(f"parent_ids inexistentes: {faltantes}")
+
+        now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             cur = conn.execute(
                 """
@@ -83,9 +153,9 @@ class EvoStore:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    project.strip(),
+                    proyecto_limpio,
                     now,
-                    summary.strip(),
+                    resumen_limpio,
                     artifact_text,
                     json.dumps(limpios, ensure_ascii=False),
                     overall,
@@ -98,15 +168,20 @@ class EvoStore:
         return self.get_candidate(cid)  # type: ignore[return-value]
 
     def get_candidate(self, candidate_id: int) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        if not self.db_path.is_file():
+            return None
+        with self._connect(read_only=True) as conn:
             row = conn.execute("SELECT * FROM candidates WHERE id = ?", (candidate_id,)).fetchone()
         return self._row_to_dict(row) if row else None
 
     def list_candidates(self, project: str, limit: int = 20) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        if not self.db_path.is_file():
+            return []
+        limite = max(1, min(int(limit), 500))
+        with self._connect(read_only=True) as conn:
             rows = conn.execute(
                 "SELECT * FROM candidates WHERE project = ? ORDER BY id DESC LIMIT ?",
-                (project.strip(), limit),
+                (str(project).strip(), limite),
             ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 

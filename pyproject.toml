@@ -1,28 +1,33 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "cortexgen"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Motor SSOT + MCP + MAP-Elites (CPU, $0) que transforma un .md crudo en libro editorial, plan de código para LLM y KB formal"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
-keywords = ["mcp", "ssot", "llm", "curriculum", "map-elites", "documentation", "ai-agents"]
+authors = [{ name = "Foxblack98" }]
+keywords = ["mcp", "model-context-protocol", "ssot", "llm", "documentation", "education", "map-elites"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Education",
-    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Documentation",
+    "Topic :: Education",
 ]
 dependencies = [
-    "mcp>=2.0.0",
-    "pydantic>=2.0.0",
+    "mcp>=2.3,<3",
+    "pydantic>=2,<3",
     "tomli>=2.0.0; python_version < '3.11'",
 ]
 
@@ -30,10 +35,28 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
     "jsonschema>=4.20.0",
+    "build>=1.2.0",
+    "twine>=5.0.0",
 ]
 
 [project.scripts]
 cortexgen = "cortexgen.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/Foxblack98/cortexgen"
+Repository = "https://github.com/Foxblack98/cortexgen"
+Issues = "https://github.com/Foxblack98/cortexgen/issues"
+Changelog = "https://github.com/Foxblack98/cortexgen/blob/main/CHANGELOG.md"
+
+[tool.setuptools.dynamic]
+version = { attr = "cortexgen.__version__" }
+
 [tool.setuptools.packages.find]
 include = ["cortexgen*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+cortexgen = [
+    "data/kb/*.md",
+    "data/skills/cortexgen/SKILL.md",
+]

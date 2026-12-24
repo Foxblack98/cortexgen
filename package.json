@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "@opencode/sdk": "^2.6.7"
+  }
+}

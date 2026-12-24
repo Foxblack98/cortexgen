@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check tag matches package version
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          python - <<'PY'
+          import os
+          import cortexgen
+          tag_version = os.environ["VERSION"].lstrip("v")
+          if tag_version != cortexgen.__version__:
+              raise SystemExit(
+                  f"Tag {os.environ['VERSION']} no coincide con cortexgen.__version__={cortexgen.__version__}"
+              )
+          print(f"Version OK: {cortexgen.__version__}")
+          PY
+
+      - name: Run tests
+        run: pytest -q
+
+      - name: Build sdist and wheel
+        run: |
+          python -m build
+          twine check --strict dist/*
+
+      - name: Export version
+        id: meta
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: echo "version=${VERSION#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-pypi:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/cortexgen/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  publish-mcp-registry:
+    needs: [verify, publish-pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.28
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Wait for version on PyPI
+        timeout-minutes: 10
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+          version = os.environ["VERSION"]
+          url = f"https://pypi.org/pypi/cortexgen/{version}/json"
+          for attempt in range(60):
+              try:
+                  with urllib.request.urlopen(url, timeout=10) as resp:
+                      data = json.load(resp)
+                  if data["info"]["version"] == version:
+                      print("PyPI release ready:", version)
+                      break
+              except Exception as exc:  # noqa: BLE001
+                  print("waiting for PyPI:", exc)
+              time.sleep(10)
+          else:
+              raise SystemExit("PyPI version did not appear within 10 minutes")
+          PY
+
+      - name: Sync server.json with release version
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          version = os.environ["VERSION"]
+          marker = "<!-- mcp-name: io.github.foxblack98/cortexgen -->"
+          if marker not in Path("README.md").read_text(encoding="utf-8"):
+              raise SystemExit("Falta el marcador mcp-name en README.md")
+          path = Path("server.json")
+          data = json.loads(path.read_text(encoding="utf-8"))
+          data["version"] = version
+          for pkg in data.get("packages", []):
+              if pkg.get("registryType") == "pypi":
+                  pkg["version"] = version
+          path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          print("server.json actualizado a", version)
+          PY
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Authenticate to MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish to MCP Registry
+        run: ./mcp-publisher publish --skip-existing
+
+  github-release:
+    needs: [verify, publish-pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --generate-notes

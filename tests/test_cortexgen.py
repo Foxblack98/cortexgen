@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -14,7 +15,7 @@ from mcp.client.stdio import stdio_client
 import pytest
 from pydantic import ValidationError
 
-from cortexgen import KB_DIR, REPO_ROOT
+from cortexgen import KB_DIR, PACKAGE_DIR, REPO_ROOT, SKILLS_DIR, __version__
 from cortexgen.core.ingest import compilar_desde_markdown, ingerir_markdown
 from cortexgen.core.models import (
     ActividadSecuencia,
@@ -39,8 +40,19 @@ from cortexgen.core.validators import VERBOS_PROHIBIDOS
 from cortexgen.evo.evaluator import CortexGenAdapter
 from cortexgen.evo.splicer import preparar_cruce_frankenstein
 from cortexgen.evo.store import EvoStore
-from cortexgen.installer import instalar_en_ides
+from cortexgen.installer import construir_entrada_mcp, instalar_en_ides
 import cortexgen.server as srv
+
+
+def _cortex_cmd() -> list[str]:
+    encontrado = shutil.which("cortexgen")
+    if encontrado:
+        return [encontrado]
+    exe_dir = Path(sys.executable).resolve().parent
+    candidato = exe_dir / ("cortexgen.exe" if sys.platform == "win32" else "cortexgen")
+    if candidato.exists():
+        return [str(candidato)]
+    return [sys.executable, "-m", "cortexgen.cli"]
 
 
 def _sesion_base(numero: int = 1, reglas: list[str] | None = None) -> SesionUnidad:
@@ -105,6 +117,10 @@ def test_recursos_kb_y_tools_registradas():
     assert len(resources) == 6
     assert len(prompts) == 1
     assert len(list(KB_DIR.glob("*.md"))) == 6
+    assert KB_DIR.is_relative_to(PACKAGE_DIR)
+    assert SKILLS_DIR.is_relative_to(PACKAGE_DIR)
+    assert (SKILLS_DIR / "cortexgen" / "SKILL.md").is_file()
+    assert __version__ == "0.3.0"
 
 
 @pytest.mark.parametrize("verbo", sorted(VERBOS_PROHIBIDOS))
@@ -154,9 +170,10 @@ def test_logica_dominio_valida_referencias_y_cobertura():
     assert any("tasa IVA" in d for d in ld.datos_requeridos_dominio)
 
 
-def test_compuerta_fase_2_y_triada_ssot_manual(tmp_path: Path):
+def test_compuerta_fase_2_y_triada_ssot_manual(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     work = tmp_path / "w"
     out = tmp_path / "out"
+    monkeypatch.setenv("CORTEXGEN_ALLOWED_ROOTS", str(tmp_path))
 
     ld = LogicaDominio(
         dominio="Contabilidad",
@@ -185,8 +202,12 @@ def test_compuerta_fase_2_y_triada_ssot_manual(tmp_path: Path):
     assert f2["aprobada_fase_2"] is False
 
     sesion = _sesion_base(1, reglas=["RN-01"])
-    with pytest.raises(ValueError, match="Fase 2 no aprobada"):
+    with pytest.raises(Exception) as exc_info:
         srv.guardar_unidad_fase_3(unidad=sesion, directorio_trabajo=str(work))
+    assert exc_info.value.__class__.__name__ == "ToolError"
+    err_payload = json.loads(str(exc_info.value))
+    assert err_payload["error"]["code"] == "PHASE2_NOT_APPROVED"
+    assert "Fase 2 no aprobada" in err_payload["error"]["message"]
 
     srv.aprobar_arquitectura_fase_2(directorio_trabajo=str(work))
     srv.guardar_unidad_fase_3(unidad=sesion, directorio_trabajo=str(work))
@@ -256,6 +277,23 @@ def test_evo_map_elites_frankenstein(tmp_path: Path):
         passed_hard_gates=True,
     )
 
+    # SQLite en WAL y lectores en modo read-only que no crean archivos
+    import sqlite3
+
+    with sqlite3.connect(str(db_path)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+    missing_db = tmp_path / "no_existe.db"
+    ro_store = EvoStore(missing_db, create=False)
+    assert ro_store.get_elites_board("contabilidad")["total_candidates"] == 0
+    assert not missing_db.exists()
+
+    # Genética: parent_ids inexistentes o métricas no finitas se rechazan
+    with pytest.raises(ValueError, match="parent_ids inexistentes"):
+        store.register_candidate("contabilidad", "x", "x", {"a": 1.0}, parent_ids=[999])
+    with pytest.raises(ValueError, match="no finita"):
+        store.register_candidate("contabilidad", "x", "x", {"a": float("nan")})
+
     board = store.get_elites_board("contabilidad")
     assert board["champions_by_dimension"]["pedagogia_score"]["candidate_id"] == cand_a["id"]
     assert board["champions_by_dimension"]["logica_dominio_score"]["candidate_id"] == cand_b["id"]
@@ -290,6 +328,10 @@ def test_installer_seguro_con_archivo_vacio_y_preservando_otros_mcps(tmp_path: P
     data = json.loads(cfg_file.read_text(encoding="utf-8"))
     assert data["mcpServers"]["cortexgen"]["args"] == ["serve"]
     assert (cfg_dir / "skills" / "cortexgen" / "SKILL.md").exists()
+    assert construir_entrada_mcp("uvx", ["cortexgen", "serve"]) == {
+        "command": "uvx",
+        "args": ["cortexgen", "serve"],
+    }
 
     # Caso 2: preservar otro servidor existente al actualizar y desinstalar
     data["mcpServers"]["otro-servidor"] = {"command": "node", "args": ["srv.js"]}
@@ -301,11 +343,28 @@ def test_installer_seguro_con_archivo_vacio_y_preservando_otros_mcps(tmp_path: P
     assert data_after["mcpServers"]["otro-servidor"]["command"] == "node"
     assert not (cfg_dir / "skills" / "cortexgen").exists()
 
+    # Caso 3: flags --command/--arg para registrar uvx cortexgen serve
+    res_uvx = instalar_en_ides(
+        target="cursor",
+        dry_run=True,
+        home_override=home,
+        command_override="uvx",
+        args_override=["cortexgen", "serve"],
+    )
+    assert res_uvx[0]["command"] == {"command": "uvx", "args": ["cortexgen", "serve"]}
+
+    from cortexgen.cli import build_parser
+
+    parsed = build_parser().parse_args(
+        ["install", "--dry-run", "--target", "cursor", "--command", "uvx", "--arg", "cortexgen", "--arg", "serve"]
+    )
+    assert parsed.command == "install"
+    assert parsed.command_override == "uvx"
+    assert parsed.arg == ["cortexgen", "serve"]
+
 
 def test_cli_run_evo_doctor_y_mcp_stdio(tmp_path: Path):
-    exe_dir = Path(sys.executable).resolve().parent
-    cortex_bin = exe_dir / ("cortexgen.exe" if sys.platform == "win32" else "cortexgen")
-    assert cortex_bin.exists()
+    cortex_cmd = _cortex_cmd()
 
     out_dir = tmp_path / "cli_out"
     db_path = tmp_path / "cli_evo.db"
@@ -313,36 +372,58 @@ def test_cli_run_evo_doctor_y_mcp_stdio(tmp_path: Path):
 
     run_proc = subprocess.run(
         [
-            str(cortex_bin), "run", str(ej_md),
+            *cortex_cmd, "run", str(ej_md),
             "--out", str(out_dir),
             "--evo-project", "contabilidad",
             "--db", str(db_path),
         ],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, encoding="utf-8", check=True,
     )
     run_json = json.loads(run_proc.stdout)
     assert len(run_json["archivos_escritos"]) == 4
     assert run_json["evo_registrado"]["candidate_id"] == 1
 
     evo_proc = subprocess.run(
-        [str(cortex_bin), "evo", "contabilidad", "--db", str(db_path)],
-        capture_output=True, text=True, check=True,
+        [*cortex_cmd, "evo", "contabilidad", "--db", str(db_path)],
+        capture_output=True, text=True, encoding="utf-8", check=True,
     )
     assert json.loads(evo_proc.stdout)["total_candidates"] == 1
 
     doc_proc = subprocess.run(
-        [str(cortex_bin), "doctor"],
-        capture_output=True, text=True, check=True,
+        [*cortex_cmd, "doctor"],
+        capture_output=True, text=True, encoding="utf-8", check=True,
     )
     doc_json = json.loads(doc_proc.stdout)
     assert doc_json["status"] == "OK"
+    assert doc_json["version"] == __version__
     assert doc_json["mcp_stdio_handshake"] == {"tools": 13, "resources": 6, "prompts": 1}
 
     async def _stdio_roundtrip():
-        params = StdioServerParameters(command=str(cortex_bin), args=["serve"])
+        params = StdioServerParameters(command=cortex_cmd[0], args=[*cortex_cmd[1:], "serve"])
         async with stdio_client(params) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
+                init = await session.initialize()
+                assert init.server_info.name == "cortexgen"
+                assert init.server_info.version == __version__
+                assert init.instructions and "verificar_parametros_fase_1" in init.instructions
+
+                tools_res = await session.list_tools()
+                by_name = {t.name: t for t in tools_res.tools}
+                assert len(by_name) == 13
+                assert by_name["verificar_parametros_fase_1"].annotations.read_only_hint is True
+                assert by_name["guardar_arquitectura_fase_2"].annotations.read_only_hint is False
+                assert by_name["evo_registrar_candidato"].annotations.idempotent_hint is False
+                assert all(t.annotations is not None and t.title for t in tools_res.tools)
+
+                resources_res = await session.list_resources()
+                assert len(resources_res.resources) == 6
+                assert all(r.mime_type == "text/markdown" for r in resources_res.resources)
+                bloom = await session.read_resource("kb://taxonomy/bloom")
+                assert "Bloom" in bloom.contents[0].text and len(bloom.contents[0].text) > 500
+
+                prompts_res = await session.list_prompts()
+                assert len(prompts_res.prompts) == 1
+
                 call_res = await session.call_tool(
                     "ingerir_fuente_markdown",
                     {"ruta_md": str(ej_md), "compilar_borrador": False},
@@ -351,7 +432,86 @@ def test_cli_run_evo_doctor_y_mcp_stdio(tmp_path: Path):
                 payload = json.loads(call_res.content[0].text)
                 assert payload["total_secciones"] == 3
 
+                # Error estructurado de dominio y confinamiento de rutas vía protocolo
+                bad_res = await session.call_tool(
+                    "ingerir_fuente_markdown",
+                    {"ruta_md": str(tmp_path / "fuera.md")},
+                )
+                assert bad_res.is_error is True
+                bad_text = bad_res.content[0].text
+                assert '"code": "PATH_NOT_ALLOWED"' in bad_text
+                assert '"details"' in bad_text
+
     asyncio.run(_stdio_roundtrip())
+
+
+def test_metadatos_de_publicacion_mcp_y_pypi():
+    server = json.loads((REPO_ROOT / "server.json").read_text(encoding="utf-8"))
+    assert server["$schema"] == "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
+    assert server["name"] == "io.github.foxblack98/cortexgen"
+    assert server["version"] == __version__
+    assert 1 <= len(server["description"]) <= 100
+    assert server["repository"]["url"] == "https://github.com/Foxblack98/cortexgen"
+    pkg = server["packages"][0]
+    assert pkg["registryType"] == "pypi"
+    assert pkg["identifier"] == "cortexgen"
+    assert pkg["version"] == __version__
+    assert pkg["runtimeHint"] == "uvx"
+    assert pkg["transport"] == {"type": "stdio"}
+    assert any(arg.get("value") == "serve" for arg in pkg["packageArguments"])
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "\n<!-- mcp-name: io.github.foxblack98/cortexgen -->\n" in readme
+    assert (REPO_ROOT / "glama.json").is_file()
+    assert (REPO_ROOT / "Dockerfile").is_file()
+    assert not (REPO_ROOT / "smithery.yaml").exists()
+
+
+def test_endurecimiento_rutas_y_estado_corrupto(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    permitido = tmp_path / "permitido"
+    permitido.mkdir()
+    monkeypatch.setenv("CORTEXGEN_ALLOWED_ROOTS", str(permitido))
+
+    # Traversal fuera de raíces permitidas
+    with pytest.raises(Exception) as exc_info:
+        srv.exportar_triada_ssot(
+            salida="todas",
+            directorio_trabajo=str(permitido),
+            directorio_destino=str(tmp_path / "fuera"),
+        )
+    assert json.loads(str(exc_info.value))["error"]["code"] == "PATH_NOT_ALLOWED"
+    assert not (tmp_path / "fuera").exists()
+
+    # Estado corrupto / versión no soportada / ausente
+    estado_path = permitido / srv.STATE_FILENAME
+    with pytest.raises(Exception) as exc_missing:
+        srv.aprobar_arquitectura_fase_2(directorio_trabajo=str(permitido))
+    assert json.loads(str(exc_missing.value))["error"]["code"] == "STATE_NOT_FOUND"
+
+    estado_path.write_text("{no es json", encoding="utf-8")
+    with pytest.raises(Exception) as exc_corrupt:
+        srv.aprobar_arquitectura_fase_2(directorio_trabajo=str(permitido))
+    assert json.loads(str(exc_corrupt.value))["error"]["code"] == "STATE_CORRUPT"
+
+    estado_path.write_text(json.dumps({"schema_version": "1.0.0"}), encoding="utf-8")
+    with pytest.raises(Exception) as exc_version:
+        srv.aprobar_arquitectura_fase_2(directorio_trabajo=str(permitido))
+    assert json.loads(str(exc_version.value))["error"]["code"] == "STATE_VERSION_UNSUPPORTED"
+
+    # Markdown inválido: extensión y tamaño
+    txt = permitido / "nota.txt"
+    txt.write_text("hola", encoding="utf-8")
+    with pytest.raises(Exception) as exc_tipo:
+        srv.ingerir_fuente_markdown(ruta_md=str(txt))
+    assert json.loads(str(exc_tipo.value))["error"]["code"] == "INVALID_FILE_TYPE"
+
+    # Herramientas evo read-only no crean la BD
+    db = permitido / "inexistente.db"
+    board = srv.evo_tablero_elites(proyecto="demo", db_path=str(db))
+    assert board["total_candidates"] == 0
+    assert not db.exists()
+    cruce = srv.evo_preparar_cruce(proyecto="demo", db_path=str(db))
+    assert cruce["listo_para_cruce"] is False
 
 
 def test_adapter_registry_y_cli_adapter_externo(tmp_path: Path):
@@ -409,23 +569,22 @@ def test_cortexgen_toml_y_html_imprimible_y_segundo_ejemplo(tmp_path: Path):
         encoding="utf-8",
     )
 
-    exe_dir = Path(sys.executable).resolve().parent
-    cortex_bin = exe_dir / ("cortexgen.exe" if sys.platform == "win32" else "cortexgen")
+    cortex_cmd = _cortex_cmd()
 
-    run_p = subprocess.run([str(cortex_bin), "run", str(fuente)], capture_output=True, text=True, check=True)
+    run_p = subprocess.run([*cortex_cmd, "run", str(fuente)], capture_output=True, text=True, encoding="utf-8", check=True)
     run_data = json.loads(run_p.stdout)
     assert run_data["config_aplicada"].endswith("cortexgen.toml")
     assert (out_cfg / "libro_publicable.html").exists()
 
     evo_pretty = subprocess.run(
-        [str(cortex_bin), "evo", "api_rest", "--db", str(db_cfg), "--pretty"],
-        capture_output=True, text=True, check=True,
+        [*cortex_cmd, "evo", "api_rest", "--db", str(db_cfg), "--pretty"],
+        capture_output=True, text=True, encoding="utf-8", check=True,
     )
     assert "CortexGen MAP-Elites" in evo_pretty.stdout
 
     doc_pretty = subprocess.run(
-        [str(cortex_bin), "doctor", "--pretty"],
-        capture_output=True, text=True, check=True,
+        [*cortex_cmd, "doctor", "--pretty"],
+        capture_output=True, text=True, encoding="utf-8", check=True,
     )
     assert "Doctor [OK]" in doc_pretty.stdout
 

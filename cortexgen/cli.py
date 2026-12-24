@@ -12,13 +12,14 @@ from typing import Any
 
 from cortexgen import KB_DIR, SKILLS_DIR, __version__
 from cortexgen.config import cargar_config
+from cortexgen.core.exporter import compilar_salidas_ssot, escribir_salidas_ssot
 from cortexgen.core.ingest import compilar_desde_markdown
 from cortexgen.evo.evaluator import CortexGenAdapter
 from cortexgen.evo.registry import default_registry
 from cortexgen.evo.splicer import preparar_cruce_frankenstein
 from cortexgen.evo.store import EvoStore
 from cortexgen.installer import instalar_en_ides, resolver_ejecutable_cortexgen
-from cortexgen.server import DEFAULT_EVO_DB, exportar_triada_ssot, run_server
+from cortexgen.server import DEFAULT_EVO_DB, run_server
 
 
 def _barra_score(score: float, ancho: int = 12) -> str:
@@ -31,6 +32,8 @@ def _cmd_install(args: argparse.Namespace) -> int:
         target=args.target,
         dry_run=args.dry_run,
         uninstall=args.uninstall,
+        command_override=args.command_override,
+        args_override=args.arg,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
@@ -53,18 +56,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         formato=formato,  # type: ignore[arg-type]
         duracion_unidad_min=duracion,
     )
-    export_res = exportar_triada_ssot(
-        salida="todas",
-        directorio_destino=str(out_dir),
-        manual=manual,
-        incluir_html=incluir_html,
-    )
+    resultados = compilar_salidas_ssot(manual, salida="todas", incluir_html=incluir_html)
+    archivos_escritos = escribir_salidas_ssot(out_dir, resultados)
     salida: dict[str, Any] = {
         "archivo_fuente": str(ruta_md),
         "config_aplicada": cfg.config_path,
         "directorio_salida": str(out_dir),
-        "archivos_escritos": export_res["archivos_escritos"],
-        "resumen_operativo": export_res["resumen_operativo"],
+        "archivos_escritos": archivos_escritos,
+        "resumen_operativo": manual.calcular_resumen_operativo().model_dump(),
     }
 
     if evo_project:
@@ -91,7 +90,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def _cmd_evo(args: argparse.Namespace) -> int:
     cfg = cargar_config()
     db_path = args.db or cfg.evo_db
-    store = EvoStore(db_path)
+    store = EvoStore(db_path, create=False)
     if args.splice:
         res = preparar_cruce_frankenstein(store, args.proyecto, args.dims)
     else:
@@ -193,6 +192,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_inst.add_argument("--dry-run", action="store_true")
     p_inst.add_argument("--uninstall", action="store_true")
+    p_inst.add_argument(
+        "--command",
+        dest="command_override",
+        default=None,
+        help="Ejecutable del servidor MCP a registrar (ej. uvx). Por defecto usa el ejecutable actual.",
+    )
+    p_inst.add_argument(
+        "--arg",
+        action="append",
+        default=None,
+        help="Argumento para el comando MCP (repetible). Ej: --arg cortexgen --arg serve.",
+    )
     p_inst.set_defaults(func=_cmd_install)
 
     p_srv = sub.add_parser("serve", help="Arranca el servidor MCP por stdio.")
@@ -220,14 +231,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_evo.add_argument("--pretty", action="store_true", help="Muestra tablero legible en consola")
     p_evo.set_defaults(func=_cmd_evo)
 
-    p_doc = sub.add_parser("doctor", help="Verifica Python, kb/, SQLite, adaptadores y handshake MCP stdio.")
+    p_doc = sub.add_parser("doctor", help="Verifica Python, data/kb, SQLite, adaptadores y handshake MCP stdio.")
     p_doc.add_argument("--pretty", action="store_true", help="Muestra resumen legible en consola")
     p_doc.set_defaults(func=_cmd_doctor)
 
     return parser
 
 
+def _configurar_salida_utf8() -> None:
+    """Evita UnicodeEncodeError en consolas Windows con code page heredada (cp1252, etc.)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> None:
+    _configurar_salida_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
     code = args.func(args)

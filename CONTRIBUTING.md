@@ -11,6 +11,15 @@ python -m venv .venv
 .\.venv\Scripts\cortexgen.exe doctor --pretty
 ```
 
+La base de conocimiento pedagógica vive en `cortexgen/data/kb/` y la skill en `cortexgen/data/skills/cortexgen/SKILL.md` (empaquetadas como package data).
+
+Para verificar el artefacto publicable:
+
+```powershell
+python -m build
+twine check --strict dist/*
+```
+
 ## Cómo agregar un adaptador externo (`cortexgen.adapters`)
 
 Cualquier paquete Python externo puede exponer su propio evaluador para el motor MAP-Elites (`evo/`) declarando un `entry_point` en su `pyproject.toml`:

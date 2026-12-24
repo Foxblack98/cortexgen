@@ -1,0 +1,50 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.foxblack98/cortexgen",
+  "title": "CortexGen",
+  "description": "Turn Markdown into a book, LLM code plan, JSON KB and MAP-Elites - local, CPU, $0.",
+  "websiteUrl": "https://github.com/Foxblack98/cortexgen",
+  "repository": {
+    "url": "https://github.com/Foxblack98/cortexgen",
+    "source": "github"
+  },
+  "version": "0.3.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "cortexgen",
+      "version": "0.3.0",
+      "runtimeHint": "uvx",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve",
+          "valueHint": "command"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "CORTEXGEN_WORKSPACE",
+          "description": "Workspace root for relative file paths (defaults to the process cwd).",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "CORTEXGEN_ALLOWED_ROOTS",
+          "description": "OS-path-separated list of allowed roots for file paths.",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "CORTEXGEN_LOG_LEVEL",
+          "description": "stderr log level: DEBUG, INFO, WARNING or ERROR.",
+          "isRequired": false,
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}
