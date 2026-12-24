@@ -6,22 +6,32 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.10", "3.12"]
+        python-version: ["3.10", "3.12", "3.13"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install CortexGen
         run: |
@@ -44,11 +54,12 @@ jobs:
 
   package:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -59,6 +70,27 @@ jobs:
           python -m build
           twine check --strict dist/*
 
+      - name: Check sdist contents
+        run: |
+          python - <<'PY'
+          import glob
+          import tarfile
+
+          sdist = glob.glob("dist/*.tar.gz")[0]
+          with tarfile.open(sdist) as archive:
+              names = set(archive.getnames())
+          required = [
+              "cortexgen/data/kb/00_system_prompt.md",
+              "cortexgen/data/kb/05_ejemplo_maestro_sesion.md",
+              "cortexgen/data/skills/cortexgen/SKILL.md",
+              "server.json",
+              "RELEASING.md",
+          ]
+          for entry in required:
+              assert any(name.endswith(entry) for name in names), f"Falta {entry} en {sdist}"
+          print("sdist contents OK:", sdist)
+          PY
+
       - name: Install wheel in clean environment
         run: |
           python -m venv /tmp/cg-venv
@@ -67,8 +99,6 @@ jobs:
           /tmp/cg-venv/bin/cortexgen doctor --pretty
           /tmp/cg-venv/bin/python - <<'PY'
           import importlib.metadata
-          import json
-          from pathlib import Path
           import cortexgen
           from cortexgen import KB_DIR, SKILLS_DIR
 
@@ -77,3 +107,15 @@ jobs:
           assert (SKILLS_DIR / "cortexgen" / "SKILL.md").is_file()
           print("Wheel data OK:", cortexgen.__version__)
           PY
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Build Docker image
+        run: docker build --tag cortexgen:ci .
+
+      - name: Smoke test container
+        run: docker run --rm --entrypoint cortexgen cortexgen:ci doctor --pretty

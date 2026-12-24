@@ -1,0 +1,15 @@
+.git
+.github
+.venv
+node_modules
+dist
+build
+*.egg-info
+__pycache__
+.pytest_cache
+tests
+examples
+*.db
+*.db-wal
+*.db-shm
+.cortexgen_estado.json

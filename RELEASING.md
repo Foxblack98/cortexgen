@@ -51,7 +51,7 @@ Al empujar un tag `v*`:
 
 1. **verify:** comprueba que el tag coincide con `cortexgen.__version__`, ejecuta `pytest`, construye sdist/wheel y pasa `twine check --strict`.
 2. **publish-pypi:** publica `dist/` en PyPI con `pypa/gh-action-pypi-publish` (OIDC, environment `pypi`).
-3. **publish-mcp-registry:** espera a que la versión aparezca en PyPI, sincroniza `server.json` con el tag, descarga y verifica `mcp-publisher` (`v1.8.28` con Sigstore/cosign), autentica con `github-oidc` y publica con `--skip-existing`.
+3. **publish-mcp-registry:** espera a que la versión aparezca en PyPI, comprueba que `server.json` y el marcador `mcp-name` coinciden con el tag, descarga y verifica `mcp-publisher` (`v1.8.28` con Sigstore/cosign), valida `server.json` contra el registro, autentica con `github-oidc` y publica con `--skip-existing`.
 4. **github-release:** crea el GitHub Release adjuntando sdist y wheel.
 
 ## 4. Verificación posterior
@@ -73,7 +73,7 @@ Al empujar un tag `v*`:
 
 ## 5. Si falla la publicación en el MCP Registry
 
-- Vuelve a ejecutar solo el job `publish-mcp-registry` (o reautentica y publica manualmente). `--skip-existing` permite reintentar una versión idéntica ya aceptada.
+- Vuelve a ejecutar los jobs fallidos: `skip-existing: true` en PyPI, `--skip-existing` en el registro y el GitHub Release idempotente permiten reintentar sin duplicar artefactos. También puedes reautenticar y publicar manualmente con `mcp-publisher`.
 - Si el error es de validación del paquete, comprueba que la versión existe en PyPI y que el README publicado contiene `mcp-name: io.github.foxblack98/cortexgen`.
 - Si cambia el contenido de `server.json`, publica una versión nueva en lugar de reutilizar la existente.
 - `mcp-publisher validate` valida `server.json` localmente antes de publicar.

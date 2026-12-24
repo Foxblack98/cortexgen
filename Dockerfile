@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml README.md LICENSE MANIFEST.in ./
+COPY pyproject.toml README.md LICENSE ./
 COPY cortexgen ./cortexgen
 
 RUN pip install --no-cache-dir . \
@@ -14,7 +14,11 @@ RUN pip install --no-cache-dir . \
     && mkdir -p /workspace \
     && chown cortexgen:cortexgen /workspace
 
-LABEL io.modelcontextprotocol.server.name="io.github.foxblack98/cortexgen"
+LABEL org.opencontainers.image.title="CortexGen" \
+      org.opencontainers.image.description="MCP server and CLI: Markdown to book, LLM plan, JSON KB and MAP-Elites" \
+      org.opencontainers.image.source="https://github.com/Foxblack98/cortexgen" \
+      org.opencontainers.image.licenses="MIT" \
+      io.modelcontextprotocol.server.name="io.github.foxblack98/cortexgen"
 
 USER cortexgen
 WORKDIR /workspace

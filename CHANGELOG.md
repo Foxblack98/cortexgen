@@ -10,8 +10,8 @@
 - Logging exclusivamente por `stderr` configurable con `CORTEXGEN_LOG_LEVEL`.
 - `cortexgen/core/exporter.py`: compilación y escritura atómica compartida de la tríada SSOT.
 - Metadatos de publicación: `server.json` para Official MCP Registry (`io.github.foxblack98/cortexgen`, PyPI vía `uvx cortexgen serve`), `glama.json`, `Dockerfile` con `stdio` y marcador `mcp-name` en el README.
-- CI: job `package` que construye sdist/wheel, valida con `twine` e instala el wheel en un entorno limpio.
-- Workflow `release.yml` con tag `v*`: tests, Trusted Publishing a PyPI, publicación verificada en Official MCP Registry con `mcp-publisher` y GitHub Release.
+- CI (Python 3.10–3.13 en Linux/Windows): job `package` que construye sdist/wheel, valida con `twine`, comprueba el contenido del sdist e instala el wheel en un entorno limpio; job `docker` que construye la imagen y ejecuta `cortexgen doctor` dentro del contenedor; Dependabot agrupado para GitHub Actions y pip.
+- Workflow `release.yml` con tag `v*`: tests, Trusted Publishing a PyPI con `skip-existing`, publicación verificada en Official MCP Registry con `mcp-publisher validate`/`publish`, GitHub Release idempotente y GitHub Actions fijadas por SHA.
 - Documentación de release (`RELEASING.md`) y README reestructurado para PyPI y clientes MCP.
 
 ### Changed
